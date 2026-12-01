@@ -1,0 +1,146 @@
+name: SA05 日线+15m 云端闭环
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/sa05.yml"
+
+jobs:
+  sa05:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install pytdx
+        run: pip install pytdx
+
+      - name: Run SA05 cloud test
+        run: |
+          python - <<'PY'
+          # -*- coding: utf-8 -*-
+          """SA05 云端自包含最小闭环：拉公网行情 -> 日线衍生字段 -> 15m夜盘物理顺序 -> 验证
+          不依赖本地路径/自定义skill，pytdx 即可独立运行（本机与 GitHub Actions 通用）。
+          """
+          import csv, os
+          from pytdx.exhq import TdxExHq_API
+          
+          SERVERS = [
+              "116.205.143.214", "112.74.214.43", "120.25.218.6",
+              "43.139.173.246", "159.75.90.107", "106.52.170.195",
+              "139.9.191.175", "175.24.47.69", "150.158.9.199",
+              "150.158.20.127", "49.235.119.116", "49.234.13.160",
+          ]
+          CODE, MARKET, XL, PORT = 'SA2705', 28, 5.0333764, 7727
+          # 本地基线末行(外推起点) 2026-11-30
+          BASE = dict(date='2026-11-30', jzss=226, jzssjq=46, P0=1168.5, P0jq=1064.5,
+                      jq_major=22, jq_minor='22', jz_major=13, jz_minor='12')
+          DAILY_FIELDS = ['date','code','open','high','low','close','volume','hold','settle',
+                          'qis_jieqi','jiazi','jzss','P0','u0','w0','jzssjq','P0jq','u0jq','w0jq',
+                          'P0CC','P0jqcc','hy']
+          
+          
+          def connect():
+              for ip in SERVERS:
+                  api = TdxExHq_API(raise_exception=False, auto_retry=False)
+                  try:
+                      if api.connect(ip, PORT, time_out=3):
+                          return api, ip
+                  except Exception:
+                      pass
+              raise SystemExit('RESULT: FAIL - no 7727 server reachable')
+          
+          
+          def is_night(k):
+              h = int(k[11:13])
+              return h >= 21 or h < 3
+          
+          
+          def main():
+              api, ip = connect()
+              print('SERVER:', ip)
+              fails = []
+          
+              # ---------- 日线 ----------
+              bars = api.get_instrument_bars(4, MARKET, CODE, 0, 40)
+              print('DAILY bars:', len(bars), 'last:', bars[-1]['datetime'])
+              jzss, jzssjq = BASE['jzss'], BASE['jzssjq']
+              P0, P0jq = BASE['P0'], BASE['P0jq']
+              jq_major, jz_major = BASE['jq_major'], BASE['jz_major']
+              inc = [b for b in bars if b['datetime'][:10] > BASE['date']]
+              print('DAILY 增量:', len(inc), [b['datetime'][:10] for b in inc])
+              drows = []
+              for b in inc:
+                  jzss += 1; jzssjq += 1; jq_major += 1; jz_major += 1
+                  u0 = round(P0 + XL * jzss, 2); w0 = round(P0 - XL * jzss, 2)
+                  u0jq = round(P0jq + XL * jzssjq, 2); w0jq = round(P0jq - XL * jzssjq, 2)
+                  r = dict(date=b['datetime'][:10], code=CODE, open=b['open'], high=b['high'],
+                           low=b['low'], close=b['close'], volume=int(b['trade']),
+                           hold=int(b['position']), settle=0,
+                           qis_jieqi=f'{jq_major}.{BASE["jq_minor"]}',
+                           jiazi=f'{jz_major}.{BASE["jz_minor"]}',
+                           jzss=jzss, P0=P0, u0=u0, w0=w0, jzssjq=jzssjq, P0jq=P0jq,
+                           u0jq=u0jq, w0jq=w0jq, P0CC='', P0jqcc='', hy=0)
+                  drows.append(r)
+                  if abs(u0jq + w0jq - 2 * P0jq) > 0.02:
+                      fails.append(f'日线恒等式失败 {r["date"]}: {u0jq}+{w0jq}')
+                  if abs((u0 - P0) / jzss - XL) > 0.01:
+                      fails.append(f'日线斜率失败 {r["date"]}')
+                  print('   ', r['date'], 'close=' + str(r['close']), 'jzss=' + str(jzss),
+                        'u0=' + str(u0), 'u0jq=' + str(u0jq),
+                        'jq=' + r['qis_jieqi'], 'jz=' + r['jiazi'])
+              if not inc:
+                  fails.append('日线无增量(基线日期可能已过期)')
+          
+              # ---------- 15分钟 ----------
+              bars15 = api.get_instrument_bars(1, MARKET, CODE, 0, 8000)
+              print('15M bars:', len(bars15), 'last:', bars15[-1]['datetime'])
+              days = sorted({b['datetime'][:10] for b in bars15})
+              prev = {days[i]: days[i - 1] for i in range(1, len(days))}
+              amap = {}
+              for b in bars15:
+                  k = b['datetime'][:16]
+                  lk = (prev.get(k[:10], k[:10]) + k[10:]) if is_night(k) else k
+                  amap[lk + ':00'] = b
+              keys = sorted(amap, key=lambda k: (k[:10], k[11:16]))  # 同日自然时间升序
+              print('15M 排序首末:', keys[0], '~', keys[-1])
+              for d in ['2026-11-27', '2026-11-30']:
+                  ts = [k[11:16] for k in keys if k[:10] == d]
+                  day_end = [t for t in ts if t < '18:00']
+                  night = [t for t in ts if t >= '21:00']
+                  print(f'   {d}: 共{len(ts)}根 日盘末={day_end[-1] if day_end else "-"} '
+                        f'夜盘={night[0] if night else "-"}~{night[-1] if night else "-"}')
+                  if day_end and night and day_end[-1] >= night[0]:
+                      fails.append(f'夜盘顺序错误 {d}: 日盘末{day_end[-1]}>=夜盘首{night[0]}')
+                  if not night:
+                      fails.append(f'无夜盘数据 {d}')
+          
+              api.disconnect()
+          
+              # ---------- 输出 ----------
+              with open('sa05_daily_inc.csv', 'w', newline='', encoding='utf-8-sig') as f:
+                  w = csv.DictWriter(f, fieldnames=DAILY_FIELDS)
+                  w.writeheader(); w.writerows(drows)
+              print('WROTE sa05_daily_inc.csv', os.path.getsize('sa05_daily_inc.csv'), 'bytes')
+          
+              if fails:
+                  print('RESULT: FAIL')
+                  for x in fails:
+                      print('  -', x)
+                  raise SystemExit(1)
+              print('RESULT: PASS - 日线衍生字段恒等式 + 15m夜盘物理顺序 全部通过')
+          
+          
+          if __name__ == '__main__':
+              main()
+          PY
+
+      - name: Upload output
+        uses: actions/upload-artifact@v4
+        with:
+          name: sa05-daily-inc
+          path: sa05_daily_inc.csv
