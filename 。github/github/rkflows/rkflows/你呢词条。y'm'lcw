@@ -1,0 +1,61 @@
+name: TDX 7727 杩為€氭€ф祴璇?
+# 鐩殑锛氶獙璇?GitHub 浜戠 runner锛堝澶栵級鑳藉惁杩炰笂鍥藉唴閫氳揪淇℃墿灞曡鎯呮湇鍔″櫒 7727
+# 瑙﹀彂锛歱ush 鍚庤嚜鍔ㄨ窇涓€娆★紝鎴?Actions 椤甸潰鎵嬪姩 Run workflow
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  connect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install pytdx
+        run: pip install pytdx
+
+      - name: Test connection to 7727
+        run: |
+          python - <<'PY'
+          from pytdx.exhq import TdxExHq_API
+
+          SERVERS = [
+              "116.205.143.214", "112.74.214.43", "120.25.218.6",
+              "43.139.173.246", "159.75.90.107", "106.52.170.195",
+              "139.9.191.175", "175.24.47.69", "150.158.9.199",
+              "150.158.20.127", "49.235.119.116", "49.234.13.160",
+          ]
+          PORT = 7727
+          ok = False
+          for ip in SERVERS:
+              api = TdxExHq_API(raise_exception=False, auto_retry=False)
+              try:
+                  if not api.connect(ip, PORT, time_out=3):
+                      print(f"TIMEOUT  {ip}:{PORT}")
+                      continue
+                  mk = api.get_markets()
+                  bars = api.get_instrument_bars(4, 28, "SA2705", 0, 5)
+                  n_mk = len(mk) if mk else 0
+                  n_bar = len(bars) if bars else 0
+                  print(f"OK       {ip}:{PORT}  markets={n_mk}  SA2705_daily_bars={n_bar}")
+                  if bars:
+                      print("         last bar:", bars[-1])
+                  api.disconnect()
+                  ok = True
+                  break
+              except Exception as e:
+                  print(f"ERROR    {ip}:{PORT}  {type(e).__name__}: {e}")
+                  try:
+                      api.disconnect()
+                  except Exception:
+                      pass
+
+          if not ok:
+              print("RESULT: FAILED - GitHub cloud runner cannot reach any 7727 server")
+              raise SystemExit(1)
+          print("RESULT: SUCCESS - cloud runner CAN reach domestic TDX server")
+          PY
