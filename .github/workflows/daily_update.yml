@@ -1,0 +1,63 @@
+name: SA05 每日定时更新
+
+on:
+  schedule:
+    - cron: '30 15 * * *'   # 北京时间 23:30 (UTC 15:30), 夜盘收盘后
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install pytdx
+        run: pip install pytdx
+
+      - name: Update SA05 data
+        run: python sa05_update_cloud.py
+
+      - name: Verify data
+        run: |
+          python - <<'PY'
+          import csv
+          d = list(csv.DictReader(open('data/SA05_daily.csv', encoding='utf-8-sig')))
+          m = list(csv.DictReader(open('data/SA05_15m.csv', encoding='utf-8-sig')))
+          assert len(d) > 1690, f'daily rows {len(d)}'
+          assert len(m) > 13000, f'15m rows {len(m)}'
+          # 日线恒等式
+          bad = 0
+          for r in d:
+              if r['P0jq'] and r['jzssjq'] and r['u0jq'] and r['w0jq']:
+                  if abs(float(r['u0jq'])+float(r['w0jq'])-2*float(r['P0jq'])) > 0.02: bad += 1
+          assert bad == 0, f'identity failures {bad}'
+          # 夜盘顺序(检查最近5天)
+          days = sorted({r['date'][:10] for r in m})[-5:]
+          for day in days:
+              ts = [r['date'][11:16] for r in m if r['date'][:10]==day]
+              dayv = [t for t in ts if t < '18:00']; night = [t for t in ts if t >= '21:00']
+              if dayv and night: assert dayv[-1] < night[0], f'night order {day}'
+          print('VERIFY PASS daily', len(d), '15m', len(m), 'last', d[-1]['date'], m[-1]['date'])
+          PY
+
+      - name: Commit and push
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email 'github-actions[bot]@users.noreply.github.com'
+          git add data/
+          if git diff --cached --quiet; then
+            echo 'No data changes to commit'
+          else
+            git commit -m 'Auto update SA05 data 2026-12-01T06:59'
+            git push
+          fi
