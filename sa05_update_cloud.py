@@ -105,9 +105,13 @@ def update_15m(api):
 
     last = rows[-1]
     jzss_base = float(last['jzss'])
-    jqm, jqn = last['qis_jieqi'].split('.')
-    jzm, jzn = last['jiazi'].split('.')
     P0 = last['P0']
+    # 节气/甲子是日级编码，权威口径在日线库（update_data.py 按节气表+甲子基准算出）。
+    # 绝不能用末值 + step 外推——那会产生 46.2/37.11 这类格式与数值全错的脏数据。
+    # update_daily() 已先把日线更新到最新，这里直接按日期查表。
+    qj_map = {}
+    for dr in load(DAILY):
+        qj_map[dr['date']] = (dr['qis_jieqi'], dr['jiazi'])
     # 只对新日期续算 step；last_day 已存在的键只覆盖行情，避免重复跑 jzss 漂移
     new_days = sorted({k[:10] for k in inc_keys if k[:10] > last_day})
     day_step = {d: i + 1 for i, d in enumerate(new_days)}
@@ -123,16 +127,29 @@ def update_15m(api):
         else:
             added += 1
             step = day_step.get(k[:10], 0)
+            qj, jz = qj_map.get(k[:10], (None, None))
+            if qj is None:
+                raise SystemExit(f'RESULT: FAIL 日线缺 {k[:10]} 的节气/甲子，拒绝写脏值')
             lmap[k] = {
                 'date': k, 'code': CODE,
                 'open': b['open'], 'high': b['high'], 'low': b['low'], 'close': b['close'],
                 'volume': int(b['trade']), 'hold': int(b['position']), 'settle': 0,
-                'qis_jieqi': f'{int(jqm) + step}.{jqn}', 'jiazi': f'{int(jzm) + step}.{jzn}',
+                'qis_jieqi': qj, 'jiazi': jz,
                 'jzss': int(jzss_base + step), 'P0': P0, 'hy': 0, 'fill': 0,
             }
+    # 校正全部已有行的节气/甲子（幂等；修复历史上外推写错的行，如 11-26~12-01）
+    fixed = 0
+    for k, r in lmap.items():
+        qj, jz = qj_map.get(k[:10], (None, None))
+        if qj is None:
+            continue
+        if r.get('qis_jieqi') != qj or r.get('jiazi') != jz:
+            r['qis_jieqi'], r['jiazi'] = qj, jz
+            fixed += 1
+
     merged = [lmap[k] for k in sorted(lmap, key=lambda k: (k[:10], k[11:16]))]
     save(M15, merged, list(rows[0].keys()))
-    print(f'15M   新增{added}行  覆盖{len(inc_keys)-added}行  写回{len(merged)}行 末{merged[-1]["date"]}')
+    print(f'15M   新增{added}行  覆盖{len(inc_keys)-added}行  节气甲子校正{fixed}行  写回{len(merged)}行 末{merged[-1]["date"]}')
 
     # 夜盘顺序断言
     for d in sorted({k[:10] for k in inc_keys})[-5:]:
