@@ -103,18 +103,26 @@ def update_15m(api):
         api_map[lk + ':00'] = b
     inc_keys = [k for k in api_map if k[:10] >= last_day]
 
-    last = rows[-1]
-    jzss_base = float(last['jzss'])
-    P0 = last['P0']
+    # ===== P0 / jzss：15m 自己的锚点口径，绝不能混入日线 P0jq =====
+    # 15m 与日线是两套独立菱形网络：15m 锚点 2026-09-16 P0=1067；日线 P0jq=1064.5。
+    # 错误基准有两个，都必须避免：
+    #   ① 取末行 P0 —— 末行一旦被日线口径污染(P0=1064.5)就整段网格错位；
+    #   ② jzss 按天+1 —— jzss 是逐 bar 计数，按天会严重滞后(本地1115 vs 仓库552)。
+    # 正确做法：找最后一根 jzss==0 的锚点行，P0 取该行；全段 jzss = 行序号 - 锚点序号。
+    ai = -1
+    anchor_p0 = None
+    for i, r in enumerate(rows):
+        if r['jzss'] in ('0', '0.0'):
+            ai, anchor_p0 = i, r['P0']
+    if ai < 0 or anchor_p0 is None:
+        raise SystemExit('RESULT: FAIL 15m 缺 jzss==0 锚点，拒绝写脏值')
+    P0 = anchor_p0
+
     # 节气/甲子是日级编码，权威口径在日线库（update_data.py 按节气表+甲子基准算出）。
-    # 绝不能用末值 + step 外推——那会产生 46.2/37.11 这类格式与数值全错的脏数据。
     # update_daily() 已先把日线更新到最新，这里直接按日期查表。
     qj_map = {}
     for dr in load(DAILY):
         qj_map[dr['date']] = (dr['qis_jieqi'], dr['jiazi'])
-    # 只对新日期续算 step；last_day 已存在的键只覆盖行情，避免重复跑 jzss 漂移
-    new_days = sorted({k[:10] for k in inc_keys if k[:10] > last_day})
-    day_step = {d: i + 1 for i, d in enumerate(new_days)}
 
     added = 0
     for k in inc_keys:
@@ -126,7 +134,6 @@ def update_15m(api):
             })
         else:
             added += 1
-            step = day_step.get(k[:10], 0)
             qj, jz = qj_map.get(k[:10], (None, None))
             if qj is None:
                 raise SystemExit(f'RESULT: FAIL 日线缺 {k[:10]} 的节气/甲子，拒绝写脏值')
@@ -135,21 +142,39 @@ def update_15m(api):
                 'open': b['open'], 'high': b['high'], 'low': b['low'], 'close': b['close'],
                 'volume': int(b['trade']), 'hold': int(b['position']), 'settle': 0,
                 'qis_jieqi': qj, 'jiazi': jz,
-                'jzss': int(jzss_base + step), 'P0': P0, 'hy': 0, 'fill': 0,
+                'jzss': 0, 'P0': P0, 'hy': 0, 'fill': 0,
             }
-    # 校正全部已有行的节气/甲子（幂等；修复历史上外推写错的行，如 11-26~12-01）
-    fixed = 0
-    for k, r in lmap.items():
-        qj, jz = qj_map.get(k[:10], (None, None))
+
+    merged = [lmap[k] for k in sorted(lmap, key=lambda k: (k[:10], k[11:16]))]
+    # 校正全部已有行的节气/甲子（幂等；修复历史上外推写错的行）
+    fixed_qj = 0
+    for r in merged:
+        qj, jz = qj_map.get(r['date'][:10], (None, None))
         if qj is None:
             continue
         if r.get('qis_jieqi') != qj or r.get('jiazi') != jz:
             r['qis_jieqi'], r['jiazi'] = qj, jz
-            fixed += 1
+            fixed_qj += 1
 
-    merged = [lmap[k] for k in sorted(lmap, key=lambda k: (k[:10], k[11:16]))]
+    # 全段重排 jzss（逐 bar +1）与 P0（锚点值恒定）——幂等，且能自愈历史污染。
+    # 若出现新锚点（未来某天 jzss 归零），以最后一个 jzss==0 行重新起段。
+    mai = -1
+    for i, r in enumerate(merged):
+        if r['jzss'] in ('0', '0.0'):
+            mai = i
+    if mai < 0:
+        raise SystemExit('RESULT: FAIL 合并后 15m 无 jzss==0 锚点')
+    for i in range(mai, len(merged)):
+        merged[i]['jzss'] = i - mai
+        merged[i]['P0'] = P0
+
     save(M15, merged, list(rows[0].keys()))
-    print(f'15M   新增{added}行  覆盖{len(inc_keys)-added}行  节气甲子校正{fixed}行  写回{len(merged)}行 末{merged[-1]["date"]}')
+    print(f'15M   新增{added}行  覆盖{len(inc_keys)-added}行  节气甲子校正{fixed_qj}行  jzss重排{len(merged)-mai}行(P0={P0})  写回{len(merged)}行 末{merged[-1]["date"]}')
+
+    # P0/jzss 断言：锚点段 P0 恒定、jzss 逐根连续
+    for i in range(mai, len(merged)):
+        if int(float(merged[i]['jzss'])) != i - mai or float(merged[i]['P0']) != float(P0):
+            raise SystemExit(f'RESULT: FAIL 15m P0/jzss 断言失败 @{merged[i]["date"]}')
 
     # 夜盘顺序断言
     for d in sorted({k[:10] for k in inc_keys})[-5:]:
